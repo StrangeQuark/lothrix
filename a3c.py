@@ -1,6 +1,8 @@
 import cv2
 import math
 import random
+from pathlib import Path
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -53,7 +55,7 @@ class Network(nn.Module):
         # Pass through FC layers
         x = F.relu(self.fc1(x))
         action_values = self.fc2a(x)
-        state_value = self.fc2s(x)[0]
+        state_value = self.fc2s(x).squeeze(-1)
         return action_values, state_value
 
 # Prepare the Atari env
@@ -70,9 +72,9 @@ class PreprocessAtari(ObservationWrapper):
         self.observation_space = Box(0.0, 1.0, obs_shape)
         self.frames = np.zeros(obs_shape, dtype = np.float32)
 
-    def reset(self):
+    def reset(self, **kwargs):
         self.frames = np.zeros_like(self.frames)
-        obs, info = self.env.reset()
+        obs, info = self.env.reset(**kwargs)
         self.update_buffer(obs)
         return self.frames, info
 
@@ -82,7 +84,7 @@ class PreprocessAtari(ObservationWrapper):
         img = cv2.resize(img, self.img_size)
         if not self.color:
             if len(img.shape) == 3 and img.shape[2] == 3:
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                img = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
         img = img.astype('float32') / 255.
         if self.color:
             self.frames = np.roll(self.frames, shift = -3, axis = 0)
@@ -98,7 +100,7 @@ class PreprocessAtari(ObservationWrapper):
         self.frames = self.observation(obs)
 
 def make_env():
-    env = gym.make("KungFuMasterDeterministic-v0", render_mode = 'rgb_array')
+    env = gym.make("KungFuMasterDeterministic-v4", render_mode = 'rgb_array')
     env = PreprocessAtari(env, height = 42, width = 42, crop = lambda img: img, dim_order = 'pytorch', color = False, n_frames = 4)
     return env
 
@@ -127,7 +129,7 @@ class Agent():
         self.optimizer = optim.Adam(self.network.parameters(), lr = learning_rate)
 
     # Act method, select an action based on state
-    def act(self, state):
+    def act(self, state, deterministic = False):
         # Ensure that our state is in a batch
         if state.ndim == 3:
             state = [state]
@@ -143,6 +145,8 @@ class Agent():
 
         # Return several actions - 1 action per each state in the batch
         # Policy states as a torch tensor, then we detach it from the computational graph, send it to the cpu, and convert it to a numpy arry
+        if deterministic:
+            return torch.argmax(policies, dim = -1).detach().cpu().numpy()
         return np.array([np.random.choice(len(p), p = p) for p in policies.detach().cpu().numpy()])
 
     # Called whenever the agent takes a step in the env
@@ -194,8 +198,9 @@ def evaluate(agent, env, n_episodes = 1):
         # Loop until the episode is done
         while True:
             # What should the agent do in this timestep? Play an action, get the next state, and get the reward for the next state
-            action = agent.act(state)
-            state, reward, done, info, _ = env.step(action[0])
+            action = agent.act(state, deterministic = True)
+            state, reward, terminated, truncated, _ = env.step(action[0])
+            done = terminated or truncated
 
             # Compute the reward
             total_reward += reward
@@ -221,7 +226,8 @@ class EnvBatch:
 
     # Step in multiple envs simultaneously
     def step(self, actions):
-        next_states, rewards, dones, infos, _ = map(np.array, zip(*[env.step(a) for env, a in zip(self.envs, actions)]))
+        next_states, rewards, terminated, truncated, infos = map(np.array, zip(*[env.step(a) for env, a in zip(self.envs, actions)]))
+        dones = np.logical_or(terminated, truncated)
         for i in range(len(self.envs)):
             if dones[i]:
                 next_states[i] = self.envs[i].reset()[0]
@@ -234,7 +240,7 @@ env_batch = EnvBatch(number_environments)
 batch_states = env_batch.reset()
 
 # Implement a progress bar
-with tqdm.trange(0, 30001) as progress_bar:
+with tqdm.trange(0, 500001) as progress_bar:
     for i in progress_bar:
         # Make the agents choose next actions
         batch_actions = agent.act(batch_states)
@@ -249,7 +255,7 @@ with tqdm.trange(0, 30001) as progress_bar:
         agent.step(batch_states, batch_actions, batch_rewards, batch_next_states, batch_dones)
         batch_states = batch_next_states
 
-        if i % 1000 == 0:
+        if i % 100000 == 0:
             print("Average agent reward: ", np.mean(evaluate(agent, env, n_episodes = 10)))
 
 # Visualize the results
@@ -262,9 +268,12 @@ def show_video_of_model(agent, env):
     while not done:
         frame = env.render()
         frames.append(frame)
-        action = agent.act(state)
-        state, reward, done, _, _ = env.step(action[0])
+        action = agent.act(state, deterministic = True)
+        state, reward, terminated, truncated, _ = env.step(action[0])
+        done = terminated or truncated
     env.close()
-    imageio.mimsave('output/video.mp4', frames, fps=30)
+    output_path = Path('output') / 'video-v2.mp4'
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    imageio.mimsave(output_path, frames, fps=30)
 
 show_video_of_model(agent, env)
